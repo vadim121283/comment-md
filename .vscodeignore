@@ -16,3 +16,8 @@ node_modules/**
 !node_modules/mdurl/**
 !node_modules/punycode.js/**
 !node_modules/uc.micro/**
+
+tests/**
+*.vsix
+
+AGENTS.md

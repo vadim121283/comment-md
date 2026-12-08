@@ -9,7 +9,6 @@
     title: document.getElementById('title'),
     floater: document.getElementById('floater'),
     btnAdd: document.getElementById('btnAdd'),
-    btnSubmit: document.getElementById('btnSubmit'),
     modal: document.getElementById('modal'),
     modalTitle: document.getElementById('modalTitle'),
     modalSnippet: document.getElementById('modalSnippet'),
@@ -43,6 +42,7 @@
     switch (msg.type) {
       case 'update':
         state.file = msg.file;
+        state.revision = msg.revision;
         state.comments = msg.comments || [];
         renderPreview(msg.html);
         renderSidebar();
@@ -62,11 +62,8 @@
         renderSidebar();
         applyHighlights();
         break;
-      case 'requestSubmit':
-        submitAll();
-        break;
-      case 'submitDone':
-        flash(`Submitted (${state.comments.length}).`);
+      case 'commentCopied':
+        flash('Copied. Delete the comment when done.');
         break;
     }
   });
@@ -92,9 +89,52 @@
     }
   }
 
+  // Normalize rendered text with a map back to source blocks. Inline formatting
+  // stays transparent; whitespace differences between preview and selection do not matter.
+  function textIndex() {
+    const walker = document.createTreeWalker(els.preview, NodeFilter.SHOW_TEXT);
+    let text = '';
+    const blocks = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      const block = findSrcBlock(node);
+      for (const char of node.textContent) {
+        if (/\s/.test(char)) {
+          if (text && !text.endsWith(' ')) { text += ' '; blocks.push(block); }
+        } else { text += char; blocks.push(block); }
+      }
+    }
+    return { text: text.trimEnd(), blocks };
+  }
+
+  function selectionContext(range) {
+    const before = document.createRange();
+    before.selectNodeContents(els.preview);
+    before.setEnd(range.startContainer, range.startOffset);
+    const after = document.createRange();
+    after.selectNodeContents(els.preview);
+    after.setStart(range.endContainer, range.endOffset);
+    return { prefix: QuoteAnchors.normalize(before.toString()).slice(-120), suffix: QuoteAnchors.normalize(after.toString()).slice(0, 120) };
+  }
+
+  function resolveAnchors() {
+    const index = textIndex();
+    for (const c of state.comments) {
+      const match = QuoteAnchors.locate(index.text, c);
+      c.anchorStatus = match.status;
+      if (match.status !== 'matched') continue;
+      const start = index.blocks[match.start];
+      const end = index.blocks[match.end - 1];
+      if (!start || !end) { c.anchorStatus = 'missing'; continue; }
+      c.startLine = Number(start.dataset.sourceLine);
+      c.endLine = Number(end.dataset.sourceLineEnd);
+    }
+  }
+
   function renderSidebar() {
     els.counter.textContent = `${state.comments.length} comment${state.comments.length === 1 ? '' : 's'}`;
     els.commentList.innerHTML = '';
+    resolveAnchors();
     const sorted = [...state.comments].sort((a, b) => a.startLine - b.startLine);
     for (const c of sorted) {
       const card = document.createElement('div');
@@ -103,7 +143,7 @@
 
       const meta = document.createElement('div');
       meta.className = 'meta';
-      meta.textContent = `lines ${c.startLine + 1}–${c.endLine}`;
+      meta.textContent = c.anchorStatus === 'matched' ? `lines ${c.startLine + 1}–${c.endLine}` : c.anchorStatus === 'ambiguous' ? 'Quote is ambiguous — verify before applying' : 'Quote not found — changed or already applied';
       card.appendChild(meta);
 
       const snip = document.createElement('div');
@@ -128,7 +168,16 @@
       });
       const gotoBtn = document.createElement('button');
       gotoBtn.textContent = 'Go to';
+      gotoBtn.disabled = c.anchorStatus !== 'matched';
       gotoBtn.addEventListener('click', () => scrollToLine(c.startLine));
+      const copyBtn = document.createElement('button');
+      copyBtn.textContent = 'Copy';
+      copyBtn.className = 'primary';
+      copyBtn.addEventListener('click', () => {
+        resolveAnchors();
+        vscode.postMessage({ type: 'copyComment', id: c.id, anchorStatus: c.anchorStatus, startLine: c.startLine, endLine: c.endLine, revision: state.revision });
+      });
+      row.appendChild(copyBtn);
       row.appendChild(gotoBtn);
       row.appendChild(editBtn);
       row.appendChild(delBtn);
@@ -144,7 +193,8 @@
     });
     const lines = new Set();
     for (const c of state.comments) {
-      for (let l = c.startLine; l <= c.endLine; l++) lines.add(l);
+      if (c.anchorStatus !== 'matched') continue;
+      for (let l = c.startLine; l < c.endLine; l++) lines.add(l);
     }
     els.preview.querySelectorAll('.src-block[data-source-line]').forEach((el) => {
       const start = parseInt(el.getAttribute('data-source-line') || '0', 10);
@@ -187,6 +237,7 @@
       startLine: parseInt(startBlock.getAttribute('data-source-line') || '0', 10),
       endLine: parseInt(endBlock.getAttribute('data-source-line-end') || endBlock.getAttribute('data-source-line') || '0', 10),
       selectedText: sel.toString(),
+      ...selectionContext(range),
     });
   });
 
@@ -210,6 +261,8 @@
     els.floater.hidden = true;
   }
 
+  els.btnAdd.addEventListener('mousedown', (event) => event.preventDefault());
+
   els.btnAdd.addEventListener('click', () => {
     if (!state.pendingSelection) return;
     openModalForNew(state.pendingSelection);
@@ -226,6 +279,8 @@
     els.modal.dataset.startLine = String(sel.startLine);
     els.modal.dataset.endLine = String(sel.endLine);
     els.modal.dataset.snippet = sel.selectedText;
+    els.modal.dataset.prefix = sel.prefix;
+    els.modal.dataset.suffix = sel.suffix;
   }
   function openModalForEdit(c) {
     state.editingId = c.id;
@@ -255,18 +310,14 @@
         startLine: parseInt(els.modal.dataset.startLine || '0', 10),
         endLine: parseInt(els.modal.dataset.endLine || '0', 10),
         selectedText: els.modal.dataset.snippet || '',
+        prefix: els.modal.dataset.prefix || '',
+        suffix: els.modal.dataset.suffix || '',
         comment: text,
       });
     }
     closeModal();
     window.getSelection()?.removeAllRanges();
   });
-
-  els.btnSubmit.addEventListener('click', submitAll);
-
-  function submitAll() {
-    vscode.postMessage({ type: 'submit', comments: state.comments });
-  }
 
   function flash(text) {
     els.counter.textContent = text;

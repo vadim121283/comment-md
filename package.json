@@ -1,18 +1,18 @@
 {
   "name": "comment-md",
   "displayName": "Comment MD",
-  "description": "Preview Markdown files with persistent per-selection comments and Mermaid support.",
-  "version": "0.1.0",
-  "publisher": "Fr4nZ82",
+  "description": "Review rendered Markdown with quote-anchored comments. Copy individual feedback to any AI agent, then resolve it at your own pace.",
+  "version": "0.3.1",
+  "publisher": "vadim121283",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Fr4nZ82/comment-md.git"
+    "url": "https://github.com/vadim121283/comment-md.git"
   },
   "bugs": {
-    "url": "https://github.com/Fr4nZ82/comment-md/issues"
+    "url": "https://github.com/vadim121283/comment-md/issues"
   },
-  "homepage": "https://github.com/Fr4nZ82/comment-md#readme",
+  "homepage": "https://github.com/vadim121283/comment-md#readme",
   "icon": "media/icon.png",
   "galleryBanner": {
     "color": "#1e293b",
@@ -28,22 +28,14 @@
   "keywords": [
     "markdown",
     "markdown preview",
-    "comment",
-    "comments",
-    "annotation",
-    "annotate",
-    "review",
-    "code review",
+    "annotations",
+    "document review",
+    "quote anchors",
+    "AI agents",
+    "feedback",
+    "clipboard",
     "mermaid",
-    "claude",
-    "claude code",
-    "anthropic",
-    "copilot",
-    "github copilot",
-    "chat",
-    "llm",
-    "ai",
-    "feedback"
+    "local-first"
   ],
   "activationEvents": [
     "onLanguage:markdown"
@@ -55,11 +47,6 @@
         "command": "commentMd.openPreview",
         "title": "Open Comment Preview",
         "category": "Comment MD"
-      },
-      {
-        "command": "commentMd.submit",
-        "title": "Submit All Comments",
-        "category": "Comment MD"
       }
     ],
     "customEditors": [
@@ -67,8 +54,12 @@
         "viewType": "commentMd.preview",
         "displayName": "Comment MD Preview",
         "selector": [
-          { "filenamePattern": "*.md" },
-          { "filenamePattern": "*.markdown" }
+          {
+            "filenamePattern": "*.md"
+          },
+          {
+            "filenamePattern": "*.markdown"
+          }
         ],
         "priority": "option"
       }
@@ -78,10 +69,6 @@
         {
           "command": "commentMd.openPreview",
           "when": "resourceExtname == .md || resourceExtname == .markdown"
-        },
-        {
-          "command": "commentMd.submit",
-          "when": "commentMd.previewOpen"
         }
       ],
       "editor/title": [
@@ -113,7 +100,7 @@
     "vscode:prepublish": "npm run compile && node ./scripts/copy-mermaid.js",
     "postinstall": "node ./scripts/copy-mermaid.js",
     "package": "vsce package",
-    "publish": "vsce publish"
+    "test": "npm run compile && node --test tests/*.test.js"
   },
   "dependencies": {
     "markdown-it": "^14.1.0",
@@ -124,6 +111,11 @@
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.80.0",
     "@vscode/vsce": "^3.2.0",
+    "jsdom": "^31.0.1",
     "typescript": "^5.4.5"
+  },
+  "author": {
+    "name": "Vadim",
+    "url": "https://github.com/vadim121283"
   }
 }

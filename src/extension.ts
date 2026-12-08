@@ -20,14 +20,6 @@ export function activate(context: vscode.ExtensionContext) {
       }
       PreviewPanel.createOrShow(context, target);
     }),
-    vscode.commands.registerCommand('commentMd.submit', () => {
-      const panel = PreviewPanel.current;
-      if (!panel) {
-        vscode.window.showWarningMessage('No Comment MD preview is active.');
-        return;
-      }
-      panel.requestSubmit();
-    }),
     vscode.window.registerCustomEditorProvider(
       CommentMdEditorProvider.viewType,
       new CommentMdEditorProvider(context),

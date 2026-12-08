@@ -209,3 +209,6 @@ button.icon {
 }
 
 [hidden] { display: none !important; }
+
+button:disabled { opacity: 0.45; cursor: default; }
+.comment-card .row { flex-wrap: wrap; }

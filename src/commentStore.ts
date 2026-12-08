@@ -8,6 +8,8 @@ export interface Comment {
   startLine: number;
   endLine: number;
   selectedText: string;
+  prefix?: string;
+  suffix?: string;
   comment: string;
   createdAt: string;
   updatedAt: string;

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { createRenderer } from './markdown';
 import { CommentStore, Comment } from './commentStore';
 
@@ -28,14 +29,14 @@ export class PreviewPanel {
     const key = mdUri.toString();
     const existing = PreviewPanel.commandPanels.get(key);
     if (existing) {
-      existing.panel.reveal();
+      existing.panel.reveal(vscode.ViewColumn.Active);
       PreviewPanel.current = existing;
       return;
     }
     const panel = vscode.window.createWebviewPanel(
       'commentMdPreview',
       `Comment MD: ${path.basename(mdUri.fsPath)}`,
-      vscode.ViewColumn.Beside,
+      vscode.ViewColumn.Active,
       PreviewPanel.webviewOptions(context)
     );
     const wrapper = new PreviewPanel(panel, mdUri, context, true);
@@ -96,10 +97,9 @@ export class PreviewPanel {
       if (doc.uri.toString() === this.mdUri.toString()) this.sendUpdate();
     });
     this.disposables.push(docChange);
-  }
-
-  requestSubmit() {
-    this.panel.webview.postMessage({ type: 'requestSubmit' });
+    this.disposables.push(vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.document.uri.toString() === this.mdUri.toString()) this.sendUpdate();
+    }));
   }
 
   private dispose() {
@@ -138,6 +138,7 @@ export class PreviewPanel {
       html,
       comments: this.store.getAll(),
       file: this.mdUri.fsPath,
+      revision: createHash('sha256').update(source).digest('hex'),
     });
   }
 
@@ -152,6 +153,8 @@ export class PreviewPanel {
           endLine: msg.endLine,
           selectedText: msg.selectedText ?? '',
           comment: msg.comment ?? '',
+          prefix: typeof msg.prefix === 'string' ? msg.prefix : '',
+          suffix: typeof msg.suffix === 'string' ? msg.suffix : '',
         });
         this.panel.webview.postMessage({ type: 'commentAdded', comment: c });
         break;
@@ -167,8 +170,32 @@ export class PreviewPanel {
         }
         break;
       }
-      case 'submit': {
-        await this.handleSubmit(msg.comments as Comment[]);
+      case 'copyComment': {
+        const c = this.store.getAll().find((item) => item.id === msg.id);
+        if (!c) break;
+        if (msg.revision !== createHash('sha256').update(this.readMarkdown()).digest('hex')) {
+          this.sendUpdate();
+          vscode.window.showInformationMessage('Document changed. Preview refreshed; click Copy again for the current location.');
+          break;
+        }
+        const location = msg.anchorStatus === 'matched' && Number.isInteger(msg.startLine)
+          ? `Lines: ${msg.startLine + 1}–${msg.endLine}`
+          : `Location: ${msg.anchorStatus === 'ambiguous' ? 'ambiguous quote — verify the intended occurrence' : 'quote no longer found — the document may already have changed'}`;
+        const folder = vscode.workspace.getWorkspaceFolder(this.mdUri);
+        const file = folder
+          ? path.relative(folder.uri.fsPath, this.mdUri.fsPath).split(path.sep).join('/')
+          : path.basename(this.mdUri.fsPath);
+        const text = [
+          'User comment:', c.comment, '', `File: ${file}`, location,
+          '', 'Selected quote:',
+          ...c.selectedText.split('\n').map((line) => '> ' + line),
+        ].join('\n');
+        try {
+          await vscode.env.clipboard.writeText(text);
+          this.panel.webview.postMessage({ type: 'commentCopied', id: c.id });
+        } catch {
+          vscode.window.showErrorMessage('Comment MD: could not copy the comment. Please try again.');
+        }
         break;
       }
       case 'log':
@@ -177,135 +204,12 @@ export class PreviewPanel {
     }
   }
 
-  private async handleSubmit(comments: Comment[]) {
-    const payload = {
-      file: this.mdUri.fsPath,
-      submittedAt: new Date().toISOString(),
-      comments: comments.map((c) => ({
-        file: this.mdUri.fsPath,
-        startLine: c.startLine,
-        endLine: c.endLine,
-        selectedText: c.selectedText,
-        comment: c.comment,
-      })),
-    };
-    const json = JSON.stringify(payload, null, 2);
-
-    const ws = vscode.workspace.getWorkspaceFolder(this.mdUri);
-    const outDir = ws
-      ? path.join(ws.uri.fsPath, '.comment-md-cache')
-      : path.join(this.context.globalStorageUri.fsPath, 'cache');
-    fs.mkdirSync(outDir, { recursive: true });
-    const stamp = Date.now();
-    const jsonFile = path.join(outDir, `submission-${stamp}.json`);
-    const mdFile = path.join(outDir, `submission-${stamp}.md`);
-    fs.writeFileSync(jsonFile, json, 'utf8');
-    fs.writeFileSync(mdFile, buildSubmissionMarkdown(payload, json), 'utf8');
-
-    await vscode.env.clipboard.writeText(json);
-
-    const sentToChat = await this.tryInsertIntoClaudeChat(mdFile);
-
-    const snapshot = this.store.getAll();
-    this.store.clear();
-    this.sendUpdate();
-
-    const summary = `Comment MD: ${snapshot.length} comment(s) submitted.`;
-    const detail = sentToChat
-      ? 'Reference inserted into Claude chat — review and press Enter.'
-      : 'Copied to clipboard + saved on disk.';
-    const choice = await vscode.window.showInformationMessage(
-      `${summary} ${detail}`,
-      'Open submission',
-      'Undo',
-      'OK'
-    );
-    if (choice === 'Open submission') {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(mdFile));
-      vscode.window.showTextDocument(doc, { preview: false });
-    } else if (choice === 'Undo') {
-      this.store.restore(snapshot);
-      this.sendUpdate();
-    }
-    this.panel.webview.postMessage({ type: 'submitDone', file: mdFile, sentToChat });
-  }
-
-  /**
-   * Best-effort: opens the Claude Code chat, makes the submission .md the
-   * active editor with a full selection, then invokes Claude Code's own
-   * `insertAtMention` command so the chat input receives an @-reference to it.
-   * Returns false silently if Claude Code is not installed or any step fails.
-   */
-  private async tryInsertIntoClaudeChat(submissionFile: string): Promise<boolean> {
-    const claude = vscode.extensions.getExtension('Anthropic.claude-code');
-    if (!claude) return false;
-    try {
-      if (!claude.isActive) await claude.activate();
-
-      const cfg = vscode.workspace.getConfiguration('claudeCode');
-      const useTerminal = cfg.get<boolean>('useTerminal') === true;
-      const preferredLocation = cfg.get<string>('preferredLocation') ?? 'panel';
-
-      const allCommands = await vscode.commands.getCommands(true);
-      const insertCmd = useTerminal
-        ? (allCommands.includes('claude-code.insertAtMentioned') ? 'claude-code.insertAtMentioned' : null)
-        : (allCommands.includes('claude-vscode.insertAtMention') ? 'claude-vscode.insertAtMention' : null);
-      if (!insertCmd) return false;
-
-      if (!useTerminal) {
-        const hasExistingClaudePanel = vscode.window.tabGroups.all
-          .flatMap((g) => g.tabs)
-          .some((t) => {
-            const input = t.input as { viewType?: string } | undefined;
-            return typeof input?.viewType === 'string' && /claude/i.test(input.viewType);
-          });
-
-        if (!hasExistingClaudePanel) {
-          const openCmd = preferredLocation === 'sidebar'
-            ? 'claude-vscode.sidebar.open'
-            : 'claude-vscode.editor.openLast';
-          if (allCommands.includes(openCmd)) {
-            try { await vscode.commands.executeCommand(openCmd); } catch { /* noop */ }
-          }
-        }
-      }
-
-      const submissionUri = vscode.Uri.file(submissionFile);
-      const doc = await vscode.workspace.openTextDocument(submissionUri);
-      const editor = await vscode.window.showTextDocument(doc, {
-        preview: true,
-        preserveFocus: false,
-        viewColumn: vscode.ViewColumn.Active,
-      });
-      const lastLine = Math.max(0, doc.lineCount - 1);
-      const lastChar = doc.lineAt(lastLine).text.length;
-      editor.selection = new vscode.Selection(0, 0, lastLine, lastChar);
-      editor.revealRange(editor.selection);
-
-      await vscode.commands.executeCommand(insertCmd);
-
-      const submissionTab = vscode.window.tabGroups.all
-        .flatMap((g) => g.tabs)
-        .find((t) => {
-          const input = t.input as { uri?: vscode.Uri } | undefined;
-          return input?.uri?.toString() === submissionUri.toString();
-        });
-      if (submissionTab) {
-        try { await vscode.window.tabGroups.close(submissionTab); } catch { /* noop */ }
-      }
-
-      return true;
-    } catch (e) {
-      console.error('[comment-md] tryInsertIntoClaudeChat failed', e);
-      return false;
-    }
-  }
-
   private buildHtml(): string {
     const webview = this.panel.webview;
     const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, 'media');
     const cssUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'preview.css'));
     const jsUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'preview.js'));
+    const anchorUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'anchors.js'));
     const mermaidUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'mermaid.min.js'));
     const nonce = getNonce();
     const csp = [
@@ -329,7 +233,7 @@ export class PreviewPanel {
     <div class="title" id="title">Comment MD</div>
     <div class="actions">
       <span class="counter" id="counter">0 comments</span>
-      <button id="btnSubmit" class="primary">Submit</button>
+      <span>Copy a comment → apply with your agent → Delete</span>
     </div>
   </header>
   <main class="layout">
@@ -357,6 +261,7 @@ export class PreviewPanel {
     </div>
   </div>
   <script nonce="${nonce}" src="${mermaidUri}"></script>
+  <script nonce="${nonce}" src="${anchorUri}"></script>
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
 </html>`;
@@ -368,54 +273,4 @@ function getNonce(): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   for (let i = 0; i < 32; i++) text += chars.charAt(Math.floor(Math.random() * chars.length));
   return text;
-}
-
-interface SubmissionPayload {
-  file: string;
-  submittedAt: string;
-  comments: Array<{
-    file: string;
-    startLine: number;
-    endLine: number;
-    selectedText: string;
-    comment: string;
-  }>;
-}
-
-function buildSubmissionMarkdown(payload: SubmissionPayload, json: string): string {
-  const lines: string[] = [];
-  lines.push(`# Comment MD submission`);
-  lines.push('');
-  lines.push(`- **Source file:** \`${payload.file}\``);
-  lines.push(`- **Submitted at:** ${payload.submittedAt}`);
-  lines.push(`- **Comments:** ${payload.comments.length}`);
-  lines.push('');
-  lines.push(`Please review the comments below and respond.`);
-  lines.push('');
-  payload.comments.forEach((c, i) => {
-    const rangeLabel = c.startLine === c.endLine
-      ? `line ${c.startLine + 1}`
-      : `lines ${c.startLine + 1}–${c.endLine}`;
-    lines.push(`## ${i + 1}. ${rangeLabel}`);
-    lines.push('');
-    lines.push('**Selected text:**');
-    lines.push('');
-    lines.push('> ' + c.selectedText.split('\n').map((l) => l || ' ').join('\n> '));
-    lines.push('');
-    lines.push('**Comment:**');
-    lines.push('');
-    lines.push(c.comment);
-    lines.push('');
-  });
-  lines.push(`---`);
-  lines.push('');
-  lines.push(`<details><summary>Raw JSON payload</summary>`);
-  lines.push('');
-  lines.push('```json');
-  lines.push(json);
-  lines.push('```');
-  lines.push('');
-  lines.push(`</details>`);
-  lines.push('');
-  return lines.join('\n');
 }
